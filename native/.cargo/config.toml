@@ -1,1 +1,7 @@
 # The Catalina port replaced libghostty-vt (the only user of LIBGHOSTTY_VT_SYS_OPTIMIZE) with alacritty_terminal.
+
+# Catalina port: link the x86_64 binary with a macOS 10.15 deployment target, so its LC_BUILD_VERSION minos is
+# 10.15 and Catalina's dyld accepts it. Target-scoped: host units (build scripts, proc macros) keep their own
+# minimum. C dependencies read MACOSX_DEPLOYMENT_TARGET from the environment (the CI workflow sets it to 10.15).
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-mmacosx-version-min=10.15"]

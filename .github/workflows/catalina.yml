@@ -1,0 +1,74 @@
+name: Catalina Release (unsigned)
+
+# Builds the x86_64 app for macOS 10.15 (Catalina) on a GitHub runner, stages the .app bundle without signing
+# credentials (STAGE_MACOS=1) and uploads RSCode.app.zip. Sign ad-hoc locally:
+#   codesign --force --deep --sign - RSCode.app && xattr -cr RSCode.app && open RSCode.app
+# The Catalina port (port/notes.md "Catalina port") replaced libghostty-vt with alacritty_terminal, bundles SQLite
+# and drops UniformTypeIdentifiers, so the binary needs no macOS 11+ symbol; native/.cargo/config.toml links the
+# x86_64 binary with a 10.15 deployment target and MACOSX_DEPLOYMENT_TARGET below steers the C dependencies.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The port's own setup: VS Code 1.151.0 in upstream/ (pnpm install + compile), the Electron reference the
+      # bundle's Info.plist and document icons come from, the built-in extensions and out-exthost. Zig is gone:
+      # the Catalina port's terminal backend is alacritty_terminal, not libghostty-vt.
+      - uses: ./.github/actions/setup
+        with:
+          macos-reference: 'true'
+          save-rust-cache: 'false'
+      - name: Build release binary (x86_64-apple-darwin)
+        working-directory: native
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release -p app --locked --target x86_64-apple-darwin
+      - name: Verify Catalina compatibility
+        working-directory: native
+        run: |
+          BIN=target/x86_64-apple-darwin/release/rscode
+          echo "=== LC_BUILD_VERSION ==="
+          otool -l "$BIN" | grep -A4 LC_BUILD_VERSION
+          MINOS=$(otool -l "$BIN" | awk '/cmd LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')
+          echo "minos = $MINOS"
+          MAJOR=${MINOS%%.*}
+          MINOR=${MINOS##*.}
+          if [ "$MAJOR" -gt 10 ] || { [ "$MAJOR" -eq 10 ] && [ "$MINOR" -gt 15 ]; }; then
+            echo "::error::binary minos $MINOS is newer than 10.15; Catalina's dyld would refuse it"
+            exit 1
+          fi
+          echo "=== Forbidden symbols (macOS 11+ only) ==="
+          if nm -u "$BIN" | grep -E 'preadv|sqlite3_changes64|sqlite3_error_offset|UTType|iconForContentType'; then
+            echo "::error::forbidden symbols present"
+            exit 1
+          fi
+          echo "OK: minos $MINOS <= 10.15, no forbidden symbols"
+          echo "=== Linked libraries ==="
+          otool -L "$BIN"
+          echo "=== Smoke --version (informational; an x64 binary on this arm64 runner needs Rosetta) ==="
+          "$BIN" --version || echo "::warning::--version did not run on the runner; the real smoke test is on the Catalina machine"
+      - name: Stage app without signing credentials
+        env:
+          REF: ${{ github.workspace }}/upstream
+          ARCH: x64
+          STAGE_MACOS: '1'
+        run: port/tools/macos/package-app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rscode-catalina-unsigned-x64
+          retention-days: 30
+          compression-level: 0
+          path: native/target/RSCode.app.zip
+          if-no-files-found: error

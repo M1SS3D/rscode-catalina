@@ -1,0 +1,292 @@
+name: Catalina Release (unsigned, ad-hoc ready)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag (ej. v1.151.0.1-catalina)'
+        required: true
+      build_mode:
+        description: 'Build mode'
+        type: choice
+        options:
+          - release
+          - debug
+        default: 'release'
+
+jobs:
+  build:
+    name: Build RSCode for macOS 10.15+
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: 10.15
+      RUSTFLAGS: "-C link-arg=-mmacosx-version-min=10.15"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-apple-darwin
+          components: rust-src
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: latest
+
+      - name: Install Node.js (exthost fallback)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            rscode/native/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rscode/native/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install system dependencies
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list protobuf >/dev/null 2>&1 || brew install protobuf
+
+      - name: Build exthost (Bun)
+        working-directory: port/tools/build
+        run: |
+          bun install
+          bun run build-exthost.ts
+
+      - name: Build app (${{ github.event.inputs.build_mode }})
+        working-directory: native
+        run: |
+          if [ "${{ github.event.inputs.build_mode }}" = "release" ]; then
+            cargo gc build -p app --release --locked
+            BINARY_PATH=target/release/rscode
+          else
+            cargo gc build -p app --locked
+            BINARY_PATH=target/debug/rscode
+          fi
+          echo "BINARY_PATH=$BINARY_PATH" >> $GITHUB_ENV
+
+      - name: Verify binary compatibility (macOS 10.15)
+        working-directory: native
+        run: |
+          echo "=== LC_BUILD_VERSION ==="
+          otool -l ${{ env.BINARY_PATH }} | grep -A3 LC_BUILD_VERSION
+          echo ""
+          echo "=== Undefined symbols check ==="
+          FORBIDDEN=$(nm -u ${{ env.BINARY_PATH }} | grep -E "preadv\$|sqlite3_changes64|sqlite3_error_offset|UTType" || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "❌ FORBIDDEN SYMBOLS FOUND:"
+            echo "$FORBIDDEN"
+            exit 1
+          else
+            echo "✅ No forbidden symbols (preadv, sqlite3_changes64, sqlite3_error_offset, UTType)"
+          fi
+          echo ""
+          echo "=== Linked libraries ==="
+          otool -L ${{ env.BINARY_PATH }}
+
+      - name: Create .app bundle (manual, no codesign)
+        working-directory: .
+        env:
+          BINARY_PATH: ${{ env.BINARY_PATH }}
+          VERSION: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          APP="rscode-catalina.app"
+          rm -rf "$APP"
+          
+          # Bundle structure
+          CONTENTS="$APP/Contents"
+          MACOS="$CONTENTS/MacOS"
+          RESOURCES="$CONTENTS/Resources"
+          APP_RESOURCES="$RESOURCES/app"
+          mkdir -p "$MACOS" "$APP_RESOURCES" "$APP_RESOURCES/bin"
+          
+          # Copy binary
+          cp "native/${{ env.BINARY_PATH }}" "$MACOS/rscode"
+          
+          # Copy exthost
+          cp -r out-exthost "$APP_RESOURCES/"
+          
+          # Copy app files (extensions, etc.)
+          # Use the existing copyAppFiles logic via bun
+          bun -e '
+            import { copyAppFiles } from "./port/package/app-files.ts";
+            import { buildProduct } from "./port/package/app-files.ts";
+            const product = await buildProduct();
+            const extensionsDir = process.env.HOME + "/Developer/vscode-ref-1.151.0/extensions";
+            await copyAppFiles("'"$APP_RESOURCES"'", extensionsDir, "darwin", "x64");
+            console.log("App files copied");
+          '
+          
+          # shell command
+          bun -e '
+            import { vscodeSrc } from "./port/lib/vscode-src.ts";
+            import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+            const shellCommand = readFileSync(vscodeSrc + "/resources/darwin/bin/code.sh", "utf8")
+              .replaceAll("@@APPNAME@@", "RSCode")
+              .replaceAll("@@NAME@@", "rscode");
+            writeFileSync("'"$APP_RESOURCES"'/bin/code", shellCommand, { mode: 0o755 });
+          '
+          
+          # product.json
+          bun -e '
+            import { buildProduct } from "./port/package/app-files.ts";
+            import { writeFileSync } from "node:fs";
+            const product = await buildProduct();
+            writeFileSync("'"$APP_RESOURCES"'/product.json", JSON.stringify(product, null, "\t"));
+          '
+          
+          # Info.plist
+          bun -e '
+            import { buildProduct, displayVersion } from "./port/package/app-files.ts";
+            import { writeFileSync } from "node:fs";
+            import { execFileSync } from "node:child_process";
+            const product = await buildProduct();
+            const ref = process.env.HOME + "/Developer/vscode-ref-1.151.0";
+            const reference = JSON.parse(execFileSync("plutil", ["-convert", "json", "-o", "-", ref + "/.build/electron/Code - OSS.app/Contents/Info.plist"]).toString());
+            const plist = {
+              CFBundleDevelopmentRegion: "en",
+              CFBundleDisplayName: product.nameLong,
+              CFBundleName: product.nameShort,
+              CFBundleExecutable: "rscode",
+              CFBundleIconFile: "AppIcon",
+              CFBundleIconName: "AppIcon",
+              CFBundleIdentifier: product.darwinBundleIdentifier,
+              CFBundleInfoDictionaryVersion: "6.0",
+              CFBundlePackageType: "APPL",
+              CFBundleShortVersionString: displayVersion(product),
+              CFBundleVersion: displayVersion(product),
+              CFBundleDocumentTypes: reference.CFBundleDocumentTypes,
+              CFBundleURLTypes: [{ CFBundleTypeRole: "Viewer", CFBundleURLName: product.nameLong, CFBundleURLSchemes: [product.urlProtocol] }],
+              LSApplicationCategoryType: "public.app-category.developer-tools",
+              LSMinimumSystemVersion: "10.15",
+              NSHighResolutionCapable: true,
+              NSMicrophoneUsageDescription: product.nameLong + " needs access to the microphone.",
+              NSCameraUsageDescription: product.nameLong + " needs access to the camera.",
+              NSSupportsAutomaticGraphicsSwitching: true,
+              NSPrincipalClass: "NSApplication",
+              NSHumanReadableCopyright: "Copyright (C) RSCode contributors and Microsoft Corporation. Apache License 2.0, portions MIT License.",
+            };
+            writeFileSync("'"$CONTENTS"'/Info.plist.json", JSON.stringify(plist));
+            execFileSync("plutil", ["-convert", "xml1", "-o", "'"$CONTENTS"'/Info.plist", "'"$CONTENTS"'/Info.plist.json"]);
+          '
+          
+          # PkgInfo
+          echo -n "APPL????" > "$CONTENTS/PkgInfo"
+          
+          # App icon (use existing fallback logic)
+          bun -e '
+            import { existsSync, mkdirSync, rmSync, cpSync } from "node:fs";
+            import { execFileSync } from "node:child_process";
+            import { join } from "node:path";
+            const resources = "'"$RESOURCES"'";
+            const source = join(process.cwd(), "port/AppIcon.png");
+            const iconset = join(process.cwd(), "native/target/AppIcon.iconset");
+            rmSync(iconset, { recursive: true, force: true });
+            mkdirSync(iconset, { recursive: true });
+            for (const [size, file] of [[16, "icon_16x16.png"], [32, "icon_16x16@2x.png"], [32, "icon_32x32.png"], [64, "icon_32x32@2x.png"], [128, "icon_128x128.png"], [256, "icon_128x128@2x.png"], [256, "icon_256x256.png"], [512, "icon_256x256@2x.png"], [512, "icon_512x512.png"], [1024, "icon_512x512@2x.png"]]) {
+              execFileSync("sips", ["-z", String(size), String(size), source, "--out", join(iconset, file)], { stdio: "ignore" });
+            }
+            execFileSync("iconutil", ["-c", "icns", iconset, "-o", join(resources, "AppIcon.icns")], { stdio: "ignore" });
+            rmSync(iconset, { recursive: true, force: true });
+            console.log("AppIcon.icns created");
+          '
+          
+          # Document icons from reference
+          bun -e '
+            import { execFileSync } from "node:child_process";
+            import { join } from "node:path";
+            import { readFileSync, writeFileSync, cpSync, existsSync } from "node:fs";
+            const ref = process.env.HOME + "/Developer/vscode-ref-1.151.0";
+            const reference = JSON.parse(execFileSync("plutil", ["-convert", "json", "-o", "-", ref + "/.build/electron/Code - OSS.app/Contents/Info.plist"]).toString());
+            for (const icon of new Set(reference.CFBundleDocumentTypes.map((t: any) => t.CFBundleTypeIconFile))) {
+              if (existsSync(join(ref, "resources/darwin", icon))) {
+                cpSync(join(ref, "resources/darwin", icon), join("'"$CONTENTS"'/Resources", icon));
+              }
+            }
+          '
+          
+          echo "✅ .app bundle created at $APP"
+          ls -la "$APP"
+
+      - name: Verify .app bundle
+        working-directory: .
+        run: |
+          APP="rscode-catalina.app"
+          echo "=== Bundle structure ==="
+          find "$APP" -type f | head -30
+          echo ""
+          echo "=== Info.plist ==="
+          plutil -p "$APP/Contents/Info.plist"
+          echo ""
+          echo "=== Binary verification ==="
+          otool -l "$APP/Contents/MacOS/rscode" | grep -A3 LC_BUILD_VERSION
+          FORBIDDEN=$(nm -u "$APP/Contents/MacOS/rscode" | grep -E "preadv\$|sqlite3_changes64|sqlite3_error_offset|UTType" || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "❌ FORBIDDEN SYMBOLS:"
+            echo "$FORBIDDEN"
+            exit 1
+          else
+            echo "✅ Clean: no forbidden symbols"
+          fi
+
+      - name: Create DMG (unsigned)
+        working-directory: .
+        run: |
+          APP="rscode-catalina.app"
+          DMG="rscode-catalina-${{ github.event.inputs.tag }}.dmg"
+          hdiutil create -volname "RSCode Catalina" \
+            -srcfolder "$APP" \
+            -ov -format UDZO \
+            "$DMG"
+          echo "DMG created: $DMG"
+          ls -lh "$DMG"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rscode-catalina-${{ github.event.inputs.tag }}
+          path: |
+            rscode/rscode-catalina.app
+            rscode/rscode-catalina-${{ github.event.inputs.tag }}.dmg
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          echo "## Build Complete ✅" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Tag | ${{ github.event.inputs.tag }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Mode | ${{ github.event.inputs.build_mode }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Runner | macos-13 (Xcode 15) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Target | macOS 10.15+ |" >> $GITHUB_STEP_SUMMARY
+          echo "| Binary | Unsigned (ad-hoc ready) |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Next steps (local on your Mac):" >> $GITHUB_STEP_SUMMARY
+          echo "1. Download artifact from Actions (rscode-catalina-<tag>.zip)" >> $GITHUB_STEP_SUMMARY
+          echo "2. Unzip and run ad-hoc sign:" >> $GITHUB_STEP_SUMMARY
+          echo '   `codesign --force --deep --sign - rscode-catalina.app`' >> $GITHUB_STEP_SUMMARY
+          echo "3. Verify: `codesign --verify --deep --strict rscode-catalina.app`" >> $GITHUB_STEP_SUMMARY
+          echo "4. Remove quarantine: `xattr -cr rscode-catalina.app`" >> $GITHUB_STEP_SUMMARY
+          echo "5. Run: `open rscode-catalina.app`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### DMG option:" >> $GITHUB_STEP_SUMMARY
+          echo "   Mount `rscode-catalina-<tag>.dmg`, drag to Applications, then run steps 2-4 on the copied app." >> $GITHUB_STEP_SUMMARY

@@ -57,49 +57,6 @@ runs:
       with:
         toolchain: stable
         components: clippy
-    - id: zig
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/zig-0.17.1
-        key: zig-0.17.1-${{ runner.os }}-${{ runner.arch }}
-    - name: Zig 0.17.1
-      # libghostty-vt-sys's build.rs builds libghostty-vt with it.
-      shell: bash
-      env:
-        CACHE_HIT: ${{ steps.zig.outputs.cache-hit }}
-      run: |
-        echo "$RUNNER_TEMP/zig-0.17.1" >> "$GITHUB_PATH"
-        if [[ $CACHE_HIT == true ]]; then
-          exit 0
-        fi
-        case "$RUNNER_OS-$RUNNER_ARCH" in
-          macOS-ARM64) zig=zig-aarch64-macos-0.17.1.tar.xz sha=75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d ;;
-          Linux-X64) zig=zig-x86_64-linux-0.17.1.tar.xz sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a ;;
-          Linux-ARM64) zig=zig-aarch64-linux-0.17.1.tar.xz sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
-          Windows-X64) zig=zig-x86_64-windows-0.17.1.zip sha=b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e ;;
-          Windows-ARM64) zig=zig-aarch64-windows-0.17.1.zip sha=4789895bdb1e312a2ea73b2a7c0a0cc8d2ab62ba6976e834a7c54cf443377c15 ;;
-          *) echo "::error::no Zig 0.17.1 archive for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
-        esac
-        curl -fsSL -o "$RUNNER_TEMP/$zig" "https://ziglang.org/download/0.17.1/$zig"
-        # macOS has shasum, not sha256sum; Git Bash on Windows has sha256sum, not shasum.
-        sha256=(shasum -a 256)
-        command -v sha256sum > /dev/null && sha256=(sha256sum)
-        echo "$sha  $RUNNER_TEMP/$zig" | "${sha256[@]}" -c -
-        case "$zig" in
-          # Git Bash on the Windows runners has no unzip; 7-Zip is on their PATH.
-          *.zip) 7z x -y -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/$zig"; dir=${zig%.zip} ;;
-          *) tar xJf "$RUNNER_TEMP/$zig" -C "$RUNNER_TEMP"; dir=${zig%.tar.xz} ;;
-        esac
-        mv "$RUNNER_TEMP/$dir" "$RUNNER_TEMP/zig-0.17.1"
-    - if: steps.zig.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/zig-0.17.1
-        key: ${{ steps.zig.outputs.cache-primary-key }}
-    # Windows keeps Zig's global cache in %LOCALAPPDATA%, not where the script writes.
-    - if: runner.os != 'Windows'
-      shell: bash
-      run: port/tools/build/fetch-ghostty-zig-packages
     # Saved from main only, as longbridge/gpui-component's CI does: PR caches scoped to their ref would evict main's.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:

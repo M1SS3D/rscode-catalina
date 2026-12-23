@@ -1,0 +1,156 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use config::registry::Registry;
+use config::service::Settings;
+use exthost::session::ForwardedRequest;
+use gpui::{EntityInputHandler, TestAppContext};
+use serde_json::json;
+
+use crate::commands::Outcome;
+use crate::host_sync::HostSync;
+use crate::languages::Languages;
+use crate::theme::load_theme;
+use crate::workbench::Workbench;
+use crate::workbench::goto_symbol::tests::open;
+
+// textMateTokenizationFeature.contribution.ts `_workbench.colorizeTextMateTokens`, as vscode-colorize-perf-tests calls it.
+#[gpui::test]
+fn colorize_text_mate_tokens_times_a_file_and_fails_without_a_tokenizer(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let extensions = exthost::scan::scan_builtin_extensions(&app_root.join("extensions")).unwrap();
+    let theme = load_theme(&extensions, "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-colorize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.ts"), "let a = 1;\nfunction f() {}\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "text").unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (sender, _messages) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&extensions), settings, HostSync::new(sender), cx));
+    let mut colorize = |file: &str| {
+        let uri = json!({ "scheme": "file", "path": dir.join(file) });
+        match workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_workbench.colorizeTextMateTokens", vec![uri], window, cx)) {
+            Outcome::Ready(result) => result,
+            Outcome::Pending(_) => panic!("answers at once"),
+        }
+    };
+    assert!(colorize("a.ts").unwrap()["tokenizeTime"].as_f64().unwrap() >= 0.);
+    assert_eq!(colorize("a.txt").unwrap_err()["message"], "Cannot resolve tokenizer for language plaintext");
+    let missing = colorize("missing.ts").unwrap_err();
+    assert!(missing["message"].as_str().unwrap().starts_with("Cannot resolve text model for resource file:///"), "{missing}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The active editor's anchor and head (line, column) and its scroll top.
+fn cursor_and_scroll(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> ((usize, usize), (usize, usize), f32) {
+    workbench.read_with(cx, |workbench, _| {
+        let editor = workbench.editors.active().unwrap();
+        let selection = editor.selection();
+        ((selection.anchor.line, selection.anchor.column), (selection.head.line, selection.head.column), editor.scroll.top)
+    })
+}
+
+/// A focused editor on a 300-line file, and the viewport's page size and line height.
+fn long_file<'a>(name: &str, cx: &'a mut TestAppContext) -> (std::path::PathBuf, gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext, usize, f32) {
+    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with(name, &[], cx);
+    let text: String = (0..300).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(dir.join("long.txt"), text).unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.open_file(dir.join("long.txt"), true, window, cx);
+        window.focus(&workbench.editor_focus, cx);
+    });
+    cx.run_until_parked();
+    let (page, line_height) = workbench.read_with(cx, |workbench, _| (workbench.editors.viewport.page_size(), workbench.editors.viewport.line_height));
+    assert!(page > 1, "the test window shows more than a page of three lines");
+    (dir, workbench, cx, page, line_height)
+}
+
+/// coreCommands.ts `ScrollLineDown`/`ScrollLineUp` (Ctrl+Down/Up, macOS Ctrl+PageDown/PageUp) scroll a line and
+/// `ScrollPageDown`/`ScrollPageUp` (Alt+PageDown/PageUp, macOS Cmd+PageDown/PageUp) a page; the cursor stays.
+#[gpui::test]
+fn scroll_keys_scroll_a_line_or_a_page_and_leave_the_cursor(cx: &mut TestAppContext) {
+    let (dir, workbench, cx, page, line_height) = long_file("scroll-keys", cx);
+    let mac = crate::keybindings::OS == crate::keybindings::Os::Macintosh;
+    let (line_down, line_up, page_down, page_up) = if mac { ("ctrl-pagedown", "ctrl-pageup", "cmd-pagedown", "cmd-pageup") } else { ("ctrl-down", "ctrl-up", "alt-pagedown", "alt-pageup") };
+    let scroll = |workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, keys: &str| {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cursor_and_scroll(workbench, cx)
+    };
+    assert_eq!(cursor_and_scroll(&workbench, cx), ((0, 0), (0, 0), 0.));
+    assert_eq!(scroll(&workbench, cx, page_down), ((0, 0), (0, 0), page as f32 * line_height));
+    assert_eq!(scroll(&workbench, cx, line_down).2, (page + 1) as f32 * line_height);
+    assert_eq!(scroll(&workbench, cx, line_up).2, page as f32 * line_height);
+    assert_eq!(scroll(&workbench, cx, page_up), ((0, 0), (0, 0), 0.));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// coreCommands.ts `CursorLineStart`/`CursorLineEnd` (macOS Ctrl+A/Ctrl+E): the model line's first and last column,
+/// with no toggle to the first non-blank character; the `Select` forms extend.
+#[gpui::test]
+fn cursor_line_start_and_end_go_to_the_line_edges(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("line-edges", &[], cx);
+    std::fs::write(dir.join("indented.txt"), "    word here\n").unwrap();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.open_file(dir.join("indented.txt"), true, window, cx);
+        window.focus(&workbench.editor_focus, cx);
+    });
+    cx.run_until_parked();
+    let run = |workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, command: &str| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, vec![], window, cx)));
+        cx.run_until_parked();
+        let (anchor, head, _) = cursor_and_scroll(workbench, cx);
+        (anchor, head)
+    };
+    assert_eq!(run(&workbench, cx, "cursorLineEnd"), ((0, 13), (0, 13)));
+    assert_eq!(run(&workbench, cx, "cursorLineStartSelect"), ((0, 13), (0, 0)));
+    assert_eq!(run(&workbench, cx, "cursorLineStart"), ((0, 0), (0, 0)), "column 0 again: no toggle to the word");
+    assert_eq!(run(&workbench, cx, "cursorLineEndSelect"), ((0, 0), (0, 13)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// rscode#370, coreCommands.ts `registerOverwritableCommand`: with an extension's `type` on top, as VSCodeVim's, typed
+/// text goes to the extension alone, and its `default:type` runs the editor's own typing, not the extension's again.
+#[gpui::test]
+fn an_extension_that_overrides_type_types_through_default_type(cx: &mut TestAppContext) {
+    let (workbench, cx, host, _) = open(cx, "default-type", "");
+    let request = |method: &str, args: serde_json::Value, cx: &mut gpui::VisualTestContext| {
+        let request = ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: method.into(), args: args.as_array().unwrap().clone() };
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx));
+        cx.run_until_parked();
+        outcome
+    };
+    let lines = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines.clone());
+    let forwarded = || host.try_iter().filter(|message| message.method == "$executeContributedCommand").map(|message| message.args).collect::<Vec<_>>();
+
+    drop(request("$registerCommand", json!(["type"]), cx));
+    workbench.update_in(cx, |workbench, window, cx| workbench.replace_text_in_range(None, "h", window, cx));
+    cx.run_until_parked();
+    assert_eq!(forwarded(), [vec![json!("type"), json!({ "text": "h" })]]);
+    assert_eq!(lines(cx), [""], "the extension decides what the key does");
+
+    drop(request("$executeCommand", json!(["default:type", [{ "text": "h" }], false]), cx));
+    assert_eq!(lines(cx), ["h"]);
+    assert!(forwarded().is_empty(), "the extension's `type` does not run again");
+}
+
+/// sidebarActions.ts `FocusSideBarAction` (ctrl+0): a hidden primary side bar is shown, preserving the active Search view.
+#[gpui::test]
+fn focus_side_bar_shows_the_hidden_side_bar(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let extensions = exthost::scan::scan_builtin_extensions(&app_root.join("extensions")).unwrap();
+    let theme = load_theme(&extensions, "Dark Modern").unwrap();
+    let (sender, _messages) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&extensions), crate::default_settings(), HostSync::new(sender), cx));
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.execute_command("workbench.view.search", Vec::new(), window, cx));
+        window.focus(&workbench.editor_focus, cx);
+    });
+    workbench.update(cx, |workbench, cx| workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, true, cx));
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar)));
+    drop(workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.focusSideBar", Vec::new(), window, cx)));
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.is_part_visible(crate::workbench::layout::Part::SideBar)));
+    assert!(workbench.update_in(cx, |workbench, window, _| workbench.search.input(crate::workbench::search_view::SearchField::Query).focus.is_focused(window)));
+}

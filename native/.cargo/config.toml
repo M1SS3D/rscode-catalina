@@ -1,0 +1,1 @@
+# The Catalina port replaced libghostty-vt (the only user of LIBGHOSTTY_VT_SYS_OPTIMIZE) with alacritty_terminal.

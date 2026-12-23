@@ -66,13 +66,13 @@ jobs:
           brew list protobuf >/dev/null 2>&1 || brew install protobuf
 
       - name: Build exthost (Bun)
-        working-directory: rscode/port/tools/build
+        working-directory: port/tools/build
         run: |
           bun install
           bun run build-exthost.ts
 
       - name: Build app (${{ github.event.inputs.build_mode }})
-        working-directory: rscode/native
+        working-directory: native
         run: |
           if [ "${{ github.event.inputs.build_mode }}" = "release" ]; then
             cargo gc build -p app --release --locked
@@ -84,7 +84,7 @@ jobs:
           echo "BINARY_PATH=$BINARY_PATH" >> $GITHUB_ENV
 
       - name: Verify binary compatibility (macOS 10.15)
-        working-directory: rscode/native
+        working-directory: native
         run: |
           echo "=== LC_BUILD_VERSION ==="
           otool -l ${{ env.BINARY_PATH }} | grep -A3 LC_BUILD_VERSION
@@ -103,7 +103,7 @@ jobs:
           otool -L ${{ env.BINARY_PATH }}
 
       - name: Create .app bundle (manual, no codesign)
-        working-directory: rscode
+        working-directory: .
         env:
           BINARY_PATH: ${{ env.BINARY_PATH }}
           VERSION: ${{ github.event.inputs.tag }}
@@ -228,7 +228,7 @@ jobs:
           ls -la "$APP"
 
       - name: Verify .app bundle
-        working-directory: rscode
+        working-directory: .
         run: |
           APP="rscode-catalina.app"
           echo "=== Bundle structure ==="
@@ -249,7 +249,7 @@ jobs:
           fi
 
       - name: Create DMG (unsigned)
-        working-directory: rscode
+        working-directory: .
         run: |
           APP="rscode-catalina.app"
           DMG="rscode-catalina-${{ github.event.inputs.tag }}.dmg"

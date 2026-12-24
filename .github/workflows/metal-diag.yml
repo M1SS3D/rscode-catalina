@@ -1,0 +1,39 @@
+name: Metal diag (temporary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Xcode version
+        run: xcodebuild -version && xcrun -sdk macosx metal --version 2>&1 | head -3
+      - name: Write test shader
+        run: |
+          cat > /tmp/t.metal << 'EOF'
+          #include <metal_stdlib>
+          using namespace metal;
+          vertex float4 v_out(uint vid [[vertex_id]]) { return float4(0.0, 0.0, 0.0, 1.0); }
+          fragment float4 f_in() { return float4(1.0); }
+          EOF
+          echo written
+      - name: Compile with min 10.15 only
+        run: xcrun -sdk macosx metal -mmacosx-version-min=10.15 -c /tmp/t.metal -o /tmp/t1.air && echo "MIN1015_OK"
+      - name: Compile with std 2.2 only
+        run: xcrun -sdk macosx metal -std=macos-metal2.2 -c /tmp/t.metal -o /tmp/t2.air && echo "STD22_OK"
+      - name: Compile with both flags
+        run: xcrun -sdk macosx metal -std=macos-metal2.2 -mmacosx-version-min=10.15 -c /tmp/t.metal -o /tmp/t3.air && echo "BOTH_OK"
+      - name: Compile the real staged shader shape (flattened, both flags)
+        run: |
+          cat > /tmp/flat.metal << 'EOF'
+          #include <metal_stdlib>
+          using namespace metal;
+          struct Prepared { float4 c0 [[flat]]; float4 c1 [[flat]]; uint tag [[flat]]; };
+          Prepared prep(float4 a) { Prepared p; p.c0 = a; p.c1 = a; p.tag = 0u; return p; }
+          struct Fin { float4 pos [[position]]; float4 bc0 [[flat]]; float4 bc1 [[flat]]; uint btag [[flat]]; };
+          vertex Fin v(uint vid [[vertex_id]]) { Fin f; Prepared p = prep(float4(1)); f.pos = float4(0); f.bc0 = p.c0; f.bc1 = p.c1; f.btag = p.tag; return f; }
+          fragment float4 f_in(Fin in [[stage_in]]) { Prepared p; p.c0 = in.bc0; p.c1 = in.bc1; p.tag = in.btag; return p.c0; }
+          EOF
+          xcrun -sdk macosx metal -std=macos-metal2.2 -mmacosx-version-min=10.15 -c /tmp/flat.metal -o /tmp/flat.air && echo "FLAT_OK"

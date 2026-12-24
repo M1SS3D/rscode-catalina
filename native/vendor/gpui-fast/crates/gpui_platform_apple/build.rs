@@ -169,7 +169,10 @@ mod apple_build {
         let target_env = env::var("CARGO_CFG_TARGET_ENV")
             .expect("Cargo sets CARGO_CFG_TARGET_ENV for build scripts");
         let (sdk, minimum_version_argument) = match (target_os.as_str(), target_env.as_str()) {
-            ("macos", _) => ("macosx", "-mmacosx-version-min=12.0"),
+            // Catalina port: the deployment target is recorded in the metallib and the macOS 10.15
+            // driver refuses a library whose target is newer than the OS it runs on ("... has a
+            // deployment target which is incompatible with this OS"), so it is 10.15, not 12.0.
+            ("macos", _) => ("macosx", "-mmacosx-version-min=10.15"),
             ("ios", "sim") => ("iphonesimulator", "-mios-simulator-version-min=15.0"),
             ("ios", "") => ("iphoneos", "-mios-version-min=15.0"),
             _ => {
@@ -185,6 +188,17 @@ mod apple_build {
         } else {
             OsString::from(sdk)
         };
+
+        // Catalina port: pin the Metal Shading Language version. A recent Xcode's metal compiler
+        // defaults to the newest language version (2.4 on Xcode 26) and tags every function with
+        // it; macOS 10.15's driver refuses functions newer than the 2.2 it supports ("... is using
+        // language version 2.4 which is incompatible with this OS"). 2.2 code runs unchanged on
+        // every newer macOS, so pinning it costs nothing elsewhere. iOS keeps the compiler
+        // default. The shaders must stay within 2.2: user structs nested inside vertex-output /
+        // fragment-input structs need 2.3 (see QuadFragmentInput / PathTileFragmentInput in
+        // src/shaders.metal, flattened for this reason).
+        let language_version_argument =
+            if target_os == "macos" { Some("-std=macos-metal2.2") } else { None };
 
         let shader_path = "./src/shaders.metal";
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -202,8 +216,8 @@ mod apple_build {
         // When targeting macOS 12+, both `metal` and `metallib` also record
         // their working directory in the metallib. Run them from OUT_DIR so
         // that path isn't the checkout either.
-        let output = Command::new("xcrun")
-            .current_dir(&out_dir)
+        let mut metal = Command::new("xcrun");
+        metal.current_dir(&out_dir)
             .arg("-sdk")
             .arg(&sdk)
             .args([
@@ -212,7 +226,11 @@ mod apple_build {
                 minimum_version_argument,
                 "-MO",
                 "-c",
-            ])
+            ]);
+        if let Some(language_version) = language_version_argument {
+            metal.arg(language_version);
+        }
+        let output = metal
             .arg(&staged_shader_path)
             .args(["-include", header_path.to_str().unwrap(), "-o"])
             .arg(&air_output_path)

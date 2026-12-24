@@ -29,7 +29,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           macos-reference: 'true'
-          save-rust-cache: 'false'
+          save-rust-cache: 'true'
       - name: Build release binary (x86_64-apple-darwin)
         working-directory: native
         run: |

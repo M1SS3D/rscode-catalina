@@ -68,7 +68,13 @@ struct QuadFragmentInput {
   uint quad_id [[flat]];
   float4 position [[position]];
   float4 border_color [[flat]];
-  PreparedBackground background;
+  // Flattened from a nested PreparedBackground: the macOS 10.15 driver only loads functions up to
+  // Metal Shading Language 2.2, and 2.2 rejects user structs nested inside vertex-output /
+  // fragment-input structs (that nesting needs 2.3, macOS 11+). Same field order as
+  // PreparedBackground, so the vertex function still aggregate-initializes them from it.
+  float4 background_color0 [[flat]];
+  float4 background_color1 [[flat]];
+  uint background_tag [[flat]];
 };
 
 constant float4 CULLED_POSITION = float4(0., 0., 0., 1.);
@@ -112,19 +118,23 @@ vertex QuadFragmentInput quad_vertex(
       quad_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
       device_position,
       border_color,
-      background};
+      background.color0,
+      background.color1,
+      background.tag};
 }
 
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
                               [[buffer(QuadInputIndex_Quads)]]) {
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-    return premultiplied_8bit(input.background.color0);
+    return premultiplied_8bit(input.background_color0);
   }
 
   Quad quad = quads[input.quad_id];
-  float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+  float4 background = background_color(
+      PreparedBackground{input.background_color0, input.background_color1,
+                         input.background_tag},
+      quad.background, quad.bounds, input.position.xy);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
@@ -897,7 +907,12 @@ struct PathTileFragmentInput {
   float4 position [[position]];
   uint tile_id [[flat]];
   float4 curve_box [[flat]];
-  PreparedBackground background;
+  // Flattened from a nested PreparedBackground, as in QuadFragmentInput: Metal Shading Language
+  // 2.2 (the highest the macOS 10.15 driver loads) rejects user structs nested inside
+  // vertex-output / fragment-input structs.
+  float4 background_color0 [[flat]];
+  float4 background_color1 [[flat]];
+  uint background_tag [[flat]];
 };
 
 vertex PathTileFragmentInput path_tile_vertex(
@@ -922,12 +937,15 @@ vertex PathTileFragmentInput path_tile_vertex(
       float2((vertex_id & 1u) != 0u ? bottom_right.x : top_left.x,
              (vertex_id & 2u) != 0u ? bottom_right.y : top_left.y);
 
+  PreparedBackground background = prepare_background(paint.color);
   return PathTileFragmentInput{
       to_device_position_impl(position, viewport_size),
       tile_id,
       float4(tile.curves_top_left.x, tile.curves_top_left.y,
              tile.curves_bottom_right.x, tile.curves_bottom_right.y),
-      prepare_background(paint.color)};
+      background.color0,
+      background.color1,
+      background.tag};
 }
 
 // Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
@@ -1004,9 +1022,9 @@ fragment float4 path_tile_fragment(
     constant PathCurve *curves [[buffer(PathTileInputIndex_Curves)]],
     constant PathPaint *paints [[buffer(PathTileInputIndex_Paints)]]) {
   float2 center = floor(input.position.xy) + 0.5;
-  if (input.background.tag == 0u &&
+  if (input.background_tag == 0u &&
       (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-    return input.background.color0;
+    return input.background_color0;
   }
   PathTile tile = tiles[input.tile_id];
   PathPaint paint = paints[tile.paint];
@@ -1041,8 +1059,10 @@ fragment float4 path_tile_fragment(
     return float4(0.0);
   }
 
-  float4 color = background_color(input.background, paint.color,
-                                  paint.bounds, input.position.xy);
+  float4 color = background_color(
+      PreparedBackground{input.background_color0, input.background_color1,
+                         input.background_tag},
+      paint.color, paint.bounds, input.position.xy);
   return float4(color.rgb, color.a * coverage);
 }
 

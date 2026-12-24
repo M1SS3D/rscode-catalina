@@ -6,34 +6,24 @@ on:
 jobs:
   diag:
     runs-on: macos-latest
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Xcode version
-        run: xcodebuild -version && xcrun -sdk macosx metal --version 2>&1 | head -3
-      - name: Write test shader
+        run: xcodebuild -version | head -2 && xcrun -sdk macosx metal --version 2>&1 | grep -i "metal version"
+      - name: Time the REAL stitched shader with the Catalina flags
         run: |
-          cat > /tmp/t.metal << 'EOF'
-          #include <metal_stdlib>
-          using namespace metal;
-          vertex float4 v_out(uint vid [[vertex_id]]) { return float4(0.0, 0.0, 0.0, 1.0); }
-          fragment float4 f_in() { return float4(1.0); }
-          EOF
-          echo written
-      - name: Compile with min 10.15 only
-        run: xcrun -sdk macosx metal -mmacosx-version-min=10.15 -c /tmp/t.metal -o /tmp/t1.air && echo "MIN1015_OK"
-      - name: Compile with std 2.2 only
-        run: xcrun -sdk macosx metal -std=macos-metal2.2 -c /tmp/t.metal -o /tmp/t2.air && echo "STD22_OK"
-      - name: Compile with both flags
-        run: xcrun -sdk macosx metal -std=macos-metal2.2 -mmacosx-version-min=10.15 -c /tmp/t.metal -o /tmp/t3.air && echo "BOTH_OK"
-      - name: Compile the real staged shader shape (flattened, both flags)
+          cd .cache-metal
+          echo "=== -std=macos-metal2.2 -mmacosx-version-min=10.15 (the port's flags) ==="
+          start=$(date +%s)
+          xcrun -sdk macosx metal -gline-tables-only -std=macos-metal2.2 -mmacosx-version-min=10.15 -MO -c stitched.metal -include scene.h -o timed22.air
+          end=$(date +%s)
+          echo "MSL22_SECONDS=$((end-start))"
+      - name: Time the REAL stitched shader with compiler defaults (reference)
         run: |
-          cat > /tmp/flat.metal << 'EOF'
-          #include <metal_stdlib>
-          using namespace metal;
-          struct Prepared { float4 c0 [[flat]]; float4 c1 [[flat]]; uint tag [[flat]]; };
-          Prepared prep(float4 a) { Prepared p; p.c0 = a; p.c1 = a; p.tag = 0u; return p; }
-          struct Fin { float4 pos [[position]]; float4 bc0 [[flat]]; float4 bc1 [[flat]]; uint btag [[flat]]; };
-          vertex Fin v(uint vid [[vertex_id]]) { Fin f; Prepared p = prep(float4(1)); f.pos = float4(0); f.bc0 = p.c0; f.bc1 = p.c1; f.btag = p.tag; return f; }
-          fragment float4 f_in(Fin in [[stage_in]]) { Prepared p; p.c0 = in.bc0; p.c1 = in.bc1; p.tag = in.btag; return p.c0; }
-          EOF
-          xcrun -sdk macosx metal -std=macos-metal2.2 -mmacosx-version-min=10.15 -c /tmp/flat.metal -o /tmp/flat.air && echo "FLAT_OK"
+          cd .cache-metal
+          echo "=== defaults (no -std, min 12.0) ==="
+          start=$(date +%s)
+          xcrun -sdk macosx metal -gline-tables-only -mmacosx-version-min=12.0 -MO -c stitched.metal -include scene.h -o timed12.air
+          end=$(date +%s)
+          echo "DEFAULT_SECONDS=$((end-start))"
